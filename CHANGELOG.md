@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.3 — 2026-12-18
+- Recover failed saves in memory across PDF tabs and offer **Retry save**. Keep final note edits with the correct PDF during slow document switches.
+- Keep mixed-size pages spaced correctly when editing the Canvas before all page sizes are available. Exclude unfinished drags from autosave.
+- Allow individual group members to be deselected without changing the group.
+- Reject invalid annotation IDs and timestamps before editing a damaged sidecar.
+- Run reproducibility tests with the project's TypeScript configuration.
+
 ## 0.4.2 — 2026-10-22
 - Export selected comments as one combined Markdown file or one file per comment, with optional document notes, PDF page links, and links back to the original comments. Selected pages and groups include all their comments, including filtered or offscreen cards.
 - Create exports inside the vault without overwriting existing files. Use numbered names for duplicates and resume remaining files after a partial export failure.

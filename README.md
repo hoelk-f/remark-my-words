@@ -100,6 +100,11 @@ when moving or backing up your documents. Renaming the PDF currently requires
 renaming its annotation file to match. Your vault's existing sync service can
 sync these files; the plugin does not provide its own synchronization.
 
+If a save fails, check that the vault is writable and choose **Retry save**.
+You can switch tabs or close the PDF and reopen it to recover the latest draft.
+**The draft stays in memory only.** Retry before quitting Obsidian, disabling
+the plugin, or reloading it.
+
 ## Keyboard shortcuts
 
 On touchscreens, spread or pinch two fingers over the PDF to zoom around their
@@ -129,6 +134,8 @@ Use **Select all pages and comments** first to include the entire document's com
 A selected page includes every comment on that page, including comments hidden
 by category filters. Selecting both a page and one of its comments exports that
 comment once. The dialog shows the number of comments and pages in the selection.
+Ctrl/⌘-click or Shift-click a member of a selected group to remove it from the
+selection while keeping the group intact.
 
 Choose one combined Markdown file (organized by PDF page, with a heading for each
 comment) or one Markdown file per comment. Exports include titles, quotes,

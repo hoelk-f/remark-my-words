@@ -81,7 +81,7 @@
 .pdfaw-selection-toolbar.is-vertical { flex-direction: column; }
 .pdfaw-selection-toolbar .pdfaw-selection-handle { cursor: grab; color: var(--pdfaw-muted); }
 .pdfaw-selection-toolbar .pdfaw-selection-handle:active { cursor: grabbing; }
-.pdfaw-status { display: none; }
+.pdfaw-save-warning { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; padding: 8px 12px; background: var(--pdfaw-panel); border-top: 2px solid var(--pdfaw-accent); }
 .pdfaw-selection-toolbar .pdfaw-icon-button { color: var(--category); }
 /* Composite the whole selection once, so even intersecting glyph boxes cannot
    darken each other while the native selection is being dragged. */

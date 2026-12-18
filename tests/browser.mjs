@@ -1,5 +1,6 @@
 import {fixturePdf, complexPdf} from "./pdf-fixtures.mjs";
 import { testPerformance } from "./performance-browser.mjs";
+import { testPersistence } from "./persistence-browser.mjs";
 import { testBoard } from "./board-browser.mjs";
 import { testExport } from "./export-browser.mjs";
 import { testCategories } from "./category-browser.mjs";
@@ -352,6 +353,7 @@ try {
   await evaluate(`view.noteInput.value='Notiz vor Dokumentwechsel';view.noteInput.dispatchEvent(new Event('input'));view.onLoadFile(new TFile('Andere.pdf'))`);
   assert.equal(await evaluate('JSON.parse(storage.get("Forschungspapier.pdf.obsidian-annot.json")).notes'), 'Notiz vor Dokumentwechsel');
   assert.equal(await evaluate('view.sidecar.notes'), '');
+  await testPersistence({evaluate, until});
   await evaluate(`storage.set('Kaputt.pdf.obsidian-annot.json','{broken');files.set('Kaputt.pdf.obsidian-annot.json',new TFile('Kaputt.pdf.obsidian-annot.json'));view.onLoadFile(new TFile('Kaputt.pdf'))`);
   assert.equal(await evaluate('view.sidecar'), null);
   assert.equal(await evaluate('storage.get("Kaputt.pdf.obsidian-annot.json")'), '{broken');

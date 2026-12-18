@@ -7,13 +7,20 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 const point = (value: unknown): value is Point => record(value) && typeof value.x === "number" && Number.isFinite(value.x) && typeof value.y === "number" && Number.isFinite(value.y);
 export const pageKey = (page: number) => `p:${page}`;
 export const cardKey = (id: string) => `a:${id}`;
+export const validId = (id: unknown): id is string => typeof id === "string" && !!id.trim() && /^.+$/.test(id);
+const memberKey = (key: unknown): key is string => typeof key === "string" &&
+  (/^p:[1-9]\d*$/.test(key) || (key.startsWith("a:") && validId(key.slice(2))));
 
 export function readLayout(value: unknown): BoardLayout {
   if (!record(value) || value.version !== 1 || !record(value.pages) || !record(value.cards) || !Array.isArray(value.groups) || typeof value.snap !== "boolean") throw new Error("Invalid canvas layout. The saved annotations have not been changed.");
-  if (!Object.entries(value.pages).every(([key, pos]) => /^[1-9]\d*$/.test(key) && point(pos)) || !Object.values(value.cards).every(point)) throw new Error("Invalid canvas position.");
+  if (!Object.entries(value.pages).every(([key, pos]) => /^[1-9]\d*$/.test(key) && point(pos)) || !Object.entries(value.cards).every(([id, pos]) => validId(id) && point(pos))) throw new Error("Invalid canvas position.");
   const ids = new Set<string>(), members = new Set<string>();
   for (const group of value.groups as unknown[]) {
-    if (!record(group) || typeof group.id !== "string" || ids.has(group.id) || typeof group.name !== "string" || !Array.isArray(group.members) || !group.members.every((key: unknown) => typeof key === "string" && /^(p:[1-9]\d*|a:.+)$/.test(key) && !members.has(key) && !!members.add(key))) throw new Error("Invalid canvas group.");
+    if (!record(group) || !validId(group.id) || ids.has(group.id) || typeof group.name !== "string" || !Array.isArray(group.members)) throw new Error("Invalid canvas group.");
+    for (const key of group.members as unknown[]) {
+      if (!memberKey(key) || members.has(key)) throw new Error("Invalid canvas group.");
+      members.add(key);
+    }
     ids.add(group.id);
   }
   return structuredClone(value) as BoardLayout;

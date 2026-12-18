@@ -1,7 +1,8 @@
 import { FileView, Menu, Notice, Plugin, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import * as pdfjs from "pdfjs-dist";
 import type { PDFDocumentProxy, PDFDocumentLoadingTask, RenderTask } from "pdfjs-dist";
-import { Annotation, Bounds, CARD_WIDTH, Category, Point, Quad, Sidecar, connection, defaultPosition, fitCamera, readSidecar } from "./model";
+import { Annotation, Bounds, CARD_WIDTH, Category, Point, Quad, Sidecar, connection, defaultPosition, fitCamera } from "./model";
+import { AnnotationStore } from "./annotation-store";
 import { CommentDraft, CommentModal } from "./editor";
 import { ExportModal } from "./export-modal";
 import { selectedComments } from "./markdown-export";
@@ -35,8 +36,8 @@ export class PdfAnnotatorView extends FileView {
   private cardsEl!: HTMLDivElement;
   private thumbnails!: HTMLDivElement;
   private noteInput!: HTMLTextAreaElement;
-  private status!: HTMLDivElement;
-  private saveStatus!: HTMLSpanElement;
+  private saveWarning!: HTMLDivElement;
+  private retrySave!: HTMLButtonElement;
   private pageInput!: HTMLInputElement;
   private pageTotal!: HTMLSpanElement;
   private zoomLabel!: HTMLButtonElement;
@@ -55,7 +56,7 @@ export class PdfAnnotatorView extends FileView {
   private dimensionFrame = 0;
   private autoPages = new Set<string>();
   private autoCards = new Set<string>();
-  private layoutSaved = false;
+  private layoutPending = false;
   private thumbQueue: number[] = [];
   private thumbRunning = false;
   private thumbButtons = new Map<number, HTMLButtonElement>();
@@ -72,8 +73,8 @@ export class PdfAnnotatorView extends FileView {
   private get rasterTimer() { return this.pages?.timer; }
   private thumbObserver: IntersectionObserver | null = null;
   private resizeObserver: ResizeObserver | null = null;
-  private saveQueue: Promise<void> = Promise.resolve();
-  private saveRevision = 0;
+  private saveQueue = Promise.resolve(true);
+  private fileRequest = 0;
   private notesTimer: number | undefined;
   private generation = 0;
   private pageGeneration = 0;
@@ -91,7 +92,7 @@ export class PdfAnnotatorView extends FileView {
   private selectionBarPosition: Point | null = null;
   private selectionDrag: { pointer: number; start: Point; origin: Point } | null = null;
   private activeId: string | null = null;
-  private gesture: { pointer: number; start: Point; origin: Point; element: HTMLElement; nodes?: Map<string, Point>; nodeKey?: string; moved?: boolean; before?: BoardLayout; marquee?: Point; additive?: Set<string> } | null = null;
+  private gesture: { pointer: number; start: Point; origin: Point; element: HTMLElement; nodes?: Map<string, Point>; nodeKey?: string; preview?: Map<string, Point>; marquee?: Point; additive?: Set<string> } | null = null;
   private selectedNodes = new Set<string>();
   private multiSelect = false;
   private multiSelectButton!: HTMLButtonElement;
@@ -108,7 +109,7 @@ export class PdfAnnotatorView extends FileView {
   private geometryFrame = 0;
   private fileReady: Promise<void> = Promise.resolve();
 
-  constructor(leaf: WorkspaceLeaf, private categories: CategoryStore, private sidebars: Sidebars) { super(leaf); }
+  constructor(leaf: WorkspaceLeaf, private categories: CategoryStore, private sidebars: Sidebars, private store: AnnotationStore) { super(leaf); }
   getViewType() { return VIEW_TYPE; }
   getDisplayText() { return this.file?.name ?? "Remark My Words"; }
   getIcon() { return "file-pen-line"; }
@@ -199,13 +200,16 @@ export class PdfAnnotatorView extends FileView {
     this.button(notesHeading, "x", "Close notes", () => this.root.removeClass("pdfaw-show-notes"));
     this.noteInput = notesPanel.createEl("textarea", { attr: { placeholder: "Notes about this document …", "aria-label": "Document notes" } });
     this.noteInput.oninput = () => {
-      if (!this.sidecar) return;
-      this.sidecar.notes = this.noteInput.value; this.saveStatus.setText("Unsaved");
+      const data = this.sidecar;
+      if (!data) return;
+      data.notes = this.noteInput.value;
       this.win.clearTimeout(this.notesTimer);
-      this.notesTimer = this.win.setTimeout(() => { this.notesTimer = undefined; void this.save(); }, 400);
+      this.notesTimer = this.win.setTimeout(() => { if (data === this.sidecar) void this.save(); }, 400);
     };
-    const status = this.root.createDiv({ cls: "pdfaw-status", attr: { hidden: "true", "aria-live": "polite" } });
-    this.status = status; this.saveStatus = status.createSpan({ text: "" });
+    this.saveWarning = this.root.createDiv({ cls: "pdfaw-save-warning", attr: { hidden: "true", role: "alert" } });
+    this.saveWarning.createSpan({ text: "Changes are only in memory. Retry before closing Obsidian." });
+    this.retrySave = this.saveWarning.createEl("button", { text: "Retry save", cls: "mod-cta", attr: { type: "button" } });
+    this.retrySave.onclick = () => { void this.save(); };
     this.setTool("select");
     // Touch events let us claim two fingers without disabling native one-finger
     // scrolling/selection in Reading mode (which cancels pointer events).
@@ -296,6 +300,22 @@ export class PdfAnnotatorView extends FileView {
   }
 
   private get layout(): BoardLayout { return this.sidecar!.canvasLayout ??= emptyLayout(); }
+  private get pageSizesReady() {
+    if (this.dimensionFrame) return false;
+    for (const surface of this.pages.surfaces.values()) if (!surface.page) return false;
+    return true;
+  }
+  // Keep provisional coordinates out of both the sidecar and undo snapshots.
+  // Missing entries are laid out again from the actual sizes on restore.
+  private layoutSnapshot(ready = this.pageSizesReady): BoardLayout {
+    const layout = this.layout;
+    if (ready) return layout;
+    const copy = { ...layout, pages: { ...layout.pages }, cards: { ...layout.cards } };
+    for (const number of this.autoPages) delete copy.pages[number];
+    for (const id of this.autoCards) delete copy.cards[id];
+    return copy;
+  }
+  private captureLayout() { return structuredClone(this.layoutSnapshot()); }
   private measureCards() { for (const [id, card] of this.cards) { const height = card.offsetHeight; if (height) this.cardSizes.set(id, height); } }
   private cardHeights() { this.measureCards(); return new Map(this.cardSizes); }
   private queueDimensions() {
@@ -313,9 +333,18 @@ export class PdfAnnotatorView extends FileView {
     if (surface) { this.pageWidth = surface.width; this.pageHeight = surface.height; }
     if (prior && next && this.mode === "canvas") { this.camera.x += (prior.x - next.x) * this.camera.zoom; this.camera.y += (prior.y - next.y) * this.camera.zoom; }
     this.applyLayout(); this.applyCamera();
-    if (this.layoutSaved) void this.save();
+    if (this.layoutPending && this.pageSizesReady) void this.save();
   }
-  private ensureBoard() { if (this.sidecar && this.pages.surfaces.size) ensureLayout(this.layout, this.pages.sizes, this.sidecar.annotations, this.cardHeights()); }
+  private ensureBoard() {
+    if (!this.sidecar || !this.pages.surfaces.size) return;
+    const layout = this.layout;
+    for (const number of this.pages.surfaces.keys()) if (!layout.pages[number]) this.autoPages.add(String(number));
+    for (const annotation of this.sidecar.annotations) if (!layout.cards[annotation.id]) this.autoCards.add(annotation.id);
+    ensureLayout(layout, this.pages.sizes, this.sidecar.annotations, this.cardHeights());
+  }
+  private pagePosition(number: number) {
+    return this.gesture?.preview?.get(pageKey(number)) ?? this.layout.pages[number];
+  }
   private installPage(surface: PageSurface) {
     surface.header.onpointerdown = event => this.startNodeDrag(event, pageKey(surface.number), surface.header);
     surface.header.onfocus = () => { this.activatePage(surface.number); this.selectNode(pageKey(surface.number), false, true); };
@@ -325,7 +354,7 @@ export class PdfAnnotatorView extends FileView {
     const boxes = new Map<string, Bounds>();
     if (!this.sidecar) return boxes;
     for (const surface of this.pages.surfaces.values()) {
-      const pos = this.layout.pages[surface.number]; if (pos) boxes.set(pageKey(surface.number), { ...pos, width: surface.width, height: surface.height });
+      const pos = this.pagePosition(surface.number); if (pos) boxes.set(pageKey(surface.number), { ...pos, width: surface.width, height: surface.height });
     }
     for (const annotation of this.sidecar.annotations) boxes.set(cardKey(annotation.id), { ...this.position(annotation), width: CARD_WIDTH, height: this.cardSizes.get(annotation.id) ?? estimatedHeight(annotation) });
     return boxes;
@@ -334,13 +363,13 @@ export class PdfAnnotatorView extends FileView {
     if (!this.sidecar) return;
     for (const surface of this.pages.surfaces.values()) {
       if (changed && !changed.has(pageKey(surface.number))) continue;
-      const pos = this.mode === "canvas" ? this.layout.pages[surface.number] : { x: 0, y: 0 };
+      const pos = this.mode === "canvas" ? this.pagePosition(surface.number) : { x: 0, y: 0 };
       if (pos) { surface.shell.style.left = `${pos.x}px`; surface.shell.style.top = `${pos.y}px`; }
       surface.shell.hidden = this.mode === "reading" && surface.number !== this.currentPage;
     }
     for (const [id, el] of this.cards) {
       if (changed && !changed.has(cardKey(id))) continue;
-      const pos = this.layout.cards[id]; if (pos) { el.style.left = `${pos.x}px`; el.style.top = `${pos.y}px`; }
+      const pos = this.gesture?.preview?.get(cardKey(id)) ?? this.layout.cards[id]; if (pos) { el.style.left = `${pos.x}px`; el.style.top = `${pos.y}px`; }
     }
     this.queueGeometry(); this.queuePageRaster();
   }
@@ -384,7 +413,15 @@ export class PdfAnnotatorView extends FileView {
   }
   private extendsSelection(event: MouseEvent) { return event.ctrlKey || event.metaKey || event.shiftKey || this.multiSelect; }
   private selectNode(key: string, additive = false, preserve = false) {
-    if (additive) { if (this.selectedNodes.has(key)) this.selectedNodes.delete(key); else this.selectedNodes.add(key); }
+    if (additive) {
+      // Split just the affected selection. The underlying group stays intact.
+      const group = this.layout.groups.find(g => this.selectedNodes.has(`g:${g.id}`) && g.members.includes(key));
+      if (group) {
+        this.selectedNodes.delete(`g:${group.id}`);
+        group.members.forEach(member => this.selectedNodes.add(member));
+      }
+      if (this.selectedNodes.has(key)) this.selectedNodes.delete(key); else this.selectedNodes.add(key);
+    }
     else if (!preserve || !this.expandedSelection().has(key) && !this.selectedNodes.has(key)) this.selectedNodes = new Set([key]);
     this.updateSelectionPaint();
   }
@@ -406,7 +443,7 @@ export class PdfAnnotatorView extends FileView {
     element.focus();
     const boxes = this.nodeBounds(), nodes = new Map<string, Point>();
     for (const member of this.expandedSelection()) { const box = boxes.get(member)!; nodes.set(member, { x: box.x, y: box.y }); }
-    this.gesture = { pointer: event.pointerId, start: { x: event.clientX, y: event.clientY }, origin: { x: 0, y: 0 }, element, nodes, nodeKey: key, before: structuredClone(this.layout) };
+    this.gesture = { pointer: event.pointerId, start: { x: event.clientX, y: event.clientY }, origin: { x: 0, y: 0 }, element, nodes, nodeKey: key };
     element.setPointerCapture(event.pointerId);
   }
   private focusPage(number: number) {
@@ -415,21 +452,21 @@ export class PdfAnnotatorView extends FileView {
     this.camera.y += 65; this.applyCamera();
   }
   private commitLayout(before: BoardLayout) {
-    if (this.history.commit(before, this.layout)) { this.autoPages.clear(); this.autoCards.clear(); this.applyLayout(); this.updateSelectionPaint(); void this.save(); }
+    if (this.history.commit(before, this.layoutSnapshot())) { this.applyLayout(); this.updateSelectionPaint(); void this.save(); }
   }
   private restoreLayout(redo: boolean) {
     if (!this.sidecar) return;
-    this.stopGesture(); const restored = redo ? this.history.redo(this.layout) : this.history.undo(this.layout);
+    this.stopGesture(); const restored = redo ? this.history.redo(this.layoutSnapshot()) : this.history.undo(this.layoutSnapshot());
     if (!restored) return;
     this.sidecar.canvasLayout = restored; this.autoPages.clear(); this.autoCards.clear(); this.ensureBoard(); this.selectedNodes.clear(); this.applyLayout(); this.updateSelectionPaint(); void this.save();
   }
-  private toggleSnap() { if (!this.sidecar) return; const before = structuredClone(this.layout); this.layout.snap = !this.layout.snap; this.commitLayout(before); }
+  private toggleSnap() { if (!this.sidecar) return; const before = this.captureLayout(); this.layout.snap = !this.layout.snap; this.commitLayout(before); }
   private groupSelection() {
     if (!this.sidecar) return;
     const members = [...this.expandedSelection()], data = this.sidecar; if (members.length < 2) { new Notice("Select at least two pages or comments to group."); return; }
     new GroupNameModal(this.app, "", this.categories.themeColors(), name => {
       if (this.sidecar !== data) return;
-      const before = structuredClone(this.layout), valid = new Set(this.nodeBounds().keys()), kept = members.filter(key => valid.has(key)); if (kept.length < 2) return;
+      const before = this.captureLayout(), valid = new Set(this.nodeBounds().keys()), kept = members.filter(key => valid.has(key)); if (kept.length < 2) return;
       this.layout.groups = this.layout.groups.map(g => ({ ...g, members: g.members.filter(key => !kept.includes(key)) })).filter(g => g.members.length);
       const id = crypto.randomUUID(); this.multiSelect = false; this.layout.groups.push({ id, name, members: kept }); this.selectedNodes = new Set([`g:${id}`]); this.commitLayout(before);
     }).open();
@@ -439,11 +476,11 @@ export class PdfAnnotatorView extends FileView {
     new GroupNameModal(this.app, group.name, this.categories.themeColors(), name => {
       if (this.sidecar !== data) return;
       const target = this.layout.groups.find(g => g.id === id); if (!target) return;
-      const before = structuredClone(this.layout); target.name = name; this.commitLayout(before);
+      const before = this.captureLayout(); target.name = name; this.commitLayout(before);
     }).open();
   }
   private ungroupSelection() {
-    const before = structuredClone(this.layout), members = this.expandedSelection();
+    const before = this.captureLayout(), members = this.expandedSelection();
     this.layout.groups = this.layout.groups.filter(g => !this.selectedNodes.has(`g:${g.id}`) && !g.members.every(key => members.has(key)));
     this.selectedNodes = members; this.commitLayout(before);
   }
@@ -512,18 +549,19 @@ export class PdfAnnotatorView extends FileView {
     await this.fileReady;
   }
   private async loadPdf(file: TFile) {
+    const request = ++this.fileRequest;
     if (!this.root) await this.onOpen();
-    await this.flushNotes(); this.releaseDocument();
+    await this.flushChanges();
+    if (request !== this.fileRequest) return;
+    this.releaseDocument();
     const generation = this.generation;
-    this.file = file; this.sidecar = null;
+    this.file = file;
     this.noteInput.disabled = true; this.noteInput.value = "";
     this.pageEl.remove(); this.pageEl = this.stage.createDiv({ cls: "pdfaw-page" }); this.cardsEl.empty(); this.links.replaceChildren(); this.thumbnails.empty();
-    this.pageEl.createDiv({ cls: "pdfaw-loading", text: "Loading PDF …" }); this.saveStatus.setText("Loading …");
+    this.pageEl.createDiv({ cls: "pdfaw-loading", text: "Loading PDF …" });
     try {
-      await this.saveQueue; if (generation !== this.generation) return;
-      const path = `${file.path}.obsidian-annot.json`;
-      const existing = this.app.vault.getAbstractFileByPath(path);
-      const data = existing instanceof TFile ? readSidecar(await this.app.vault.read(existing), file.path) : { version: 2 as const, pdfPath: file.path, annotations: [], notes: "" };
+      const data = await this.store.load(file.path);
+      if (generation !== this.generation) return;
       const buffer = await this.app.vault.readBinary(file);
       if (generation !== this.generation) return;
       // A local Blob uses the bundled worker with no network or extra asset.
@@ -533,32 +571,42 @@ export class PdfAnnotatorView extends FileView {
       const pdf = await this.loading.promise;
       if (generation !== this.generation) { void pdf.destroy(); return; }
       this.pdf = pdf; this.sidecar = data; this.renderFilters();
-      this.noteInput.disabled = false; this.noteInput.value = data.notes; this.saveStatus.setText("Local to vault");
+      this.noteInput.disabled = false; this.noteInput.value = data.notes;
+      this.saveWarning.hidden = !this.store.hasDraft(data.pdfPath);
       this.pageTotal.setText(String(pdf.numPages)); this.pageInput.max = String(pdf.numPages);
       this.pageEl.remove(); await this.pages.prepare(pdf);
       if (generation !== this.generation) return;
-      this.autoPages = new Set([...this.pages.surfaces.keys()].map(String).filter(number => !this.layout.pages[number]));
-      this.autoCards = new Set(data.annotations.filter(a => !this.layout.cards[a.id]).map(a => a.id));
       this.currentPage = 1; this.ensureBoard(); this.activatePage(1); this.renderAnnotations(); await this.showPage(1);
       if (generation !== this.generation) return;
       this.pages.prepareRemaining(); this.buildThumbnails();
+      void this.pages.metadataReady.then(() => {
+        // Same-sized pages finish without triggering a dimension update.
+        if (generation === this.generation && this.layoutPending && this.pageSizesReady) void this.save();
+      });
     } catch (error) {
       if (generation !== this.generation) return;
       this.pageEl.empty();
       this.pageEl.createDiv({ cls: "pdfaw-loading pdfaw-error", text: `Could not open PDF. ${error instanceof Error ? error.message : String(error)}` });
-      this.saveStatus.setText("Failed to load");
       new Notice("Remark My Words: Failed to load. Existing annotation files have not been changed.");
       console.error("Remark My Words", error);
     }
   }
 
-  async onUnloadFile() { await this.flushNotes(); this.releaseDocument(); this.sidecar = null; }
+  async onUnloadFile() {
+    const request = ++this.fileRequest;
+    await this.flushChanges();
+    if (request === this.fileRequest) this.releaseDocument();
+  }
   async onClose() {
-    await this.flushNotes(); this.releaseDocument(); this.commentPreview.destroy(); this.resizeObserver?.disconnect(); this.win.cancelAnimationFrame(this.geometryFrame);
+    await this.onUnloadFile(); this.commentPreview.destroy(); this.resizeObserver?.disconnect(); this.win.cancelAnimationFrame(this.geometryFrame);
     if (this.workerUrl) URL.revokeObjectURL(this.workerUrl);
     this.workerUrl = null;
   }
   private releaseDocument() {
+    this.sidecar = null;
+    this.win.clearTimeout(this.notesTimer); this.notesTimer = undefined;
+    this.saveQueue = Promise.resolve(true);
+    this.saveWarning.hidden = true; this.retrySave.disabled = false;
     if (this.sidebars.context?.owner === this) this.sidebars.update(null);
     this.resetPinch();
     this.commentPreview.hide();
@@ -567,7 +615,7 @@ export class PdfAnnotatorView extends FileView {
     this.win.cancelAnimationFrame(this.rasterFrame); this.rasterFrame = 0;
     this.win.cancelAnimationFrame(this.dimensionFrame); this.dimensionFrame = 0;
     this.win.cancelAnimationFrame(this.geometryFrame); this.geometryFrame = 0;
-    this.autoPages.clear(); this.autoCards.clear(); this.layoutSaved = false;
+    this.autoPages.clear(); this.autoCards.clear(); this.layoutPending = false;
     this.cardSizes.clear(); this.cardSignatures.clear(); this.connections.clear(); this.thumbQueue = []; this.thumbRunning = false;
     this.groupElements.clear(); this.groupsEl?.empty();
     this.thumbObserver?.disconnect();
@@ -579,26 +627,34 @@ export class PdfAnnotatorView extends FileView {
     this.cards.clear(); this.thumbButtons.clear();
     this.gesture = null; this.activeId = null;
   }
-  private async flushNotes() {
-    if (this.notesTimer !== undefined) { this.win.clearTimeout(this.notesTimer); this.notesTimer = undefined; await this.save(); }
-    await this.saveQueue;
+  private async flushChanges() {
+    const data = this.sidecar;
+    if (!data) return;
+    this.noteInput.disabled = true;
+    this.stopGesture(true);
+    // Drain even a final input event or edit arriving during a slow write.
+    let pending: Promise<boolean>;
+    do {
+      pending = this.notesTimer !== undefined ? this.save() : this.saveQueue;
+      await pending;
+    } while (this.sidecar === data && (this.notesTimer !== undefined || pending !== this.saveQueue));
   }
-  private save(): Promise<void> {
-    if (!this.sidecar) return Promise.resolve();
-    this.layoutSaved = true;
-    const path = `${this.sidecar.pdfPath}.obsidian-annot.json`, data = JSON.stringify(this.sidecar, null, 2);
-    const generation = this.generation, revision = ++this.saveRevision;
-    this.saveStatus.setText("Saving …");
-    this.saveQueue = this.saveQueue.then(async () => {
-      const file = this.app.vault.getAbstractFileByPath(path);
-      if (file instanceof TFile) await this.app.vault.modify(file, data); else await this.app.vault.create(path, data);
-      if (generation === this.generation && revision === this.saveRevision) this.saveStatus.setText("Saved to vault");
-    }).catch(error => {
-      if (generation === this.generation) this.saveStatus.setText("Failed to save");
-      new Notice("Could not save comments. Check write permissions for the vault.");
-      console.error("Remark My Words: save", error);
+  private save(): Promise<boolean> {
+    const data = this.sidecar;
+    if (!data) return Promise.resolve(true);
+    this.win.clearTimeout(this.notesTimer); this.notesTimer = undefined;
+    this.layoutPending = !this.pageSizesReady;
+    const canvasLayout = this.layoutSnapshot(!this.layoutPending);
+    this.retrySave.disabled = true;
+    const pending = this.store.save({ ...data, canvasLayout }).then(saved => {
+      if (this.sidecar === data && this.saveQueue === pending) {
+        this.retrySave.disabled = false;
+        this.saveWarning.hidden = saved;
+      }
+      return saved;
     });
-    return this.saveQueue;
+    this.saveQueue = pending;
+    return pending;
   }
 
   private async renderCanvas(page: pdfjs.PDFPageProxy, canvas: HTMLCanvasElement, scale: number, density: number) {
@@ -617,7 +673,12 @@ export class PdfAnnotatorView extends FileView {
   private refreshViewport() {
     this.win.cancelAnimationFrame(this.rasterFrame); this.rasterFrame = 0;
     if (!this.sidecar || !this.pages.surfaces.size) return;
-    this.pages.update(this.mode, this.currentPage, this.camera.zoom, this.viewport, this.camera, this.layout.pages);
+    let positions = this.layout.pages;
+    if (this.gesture?.preview) {
+      positions = { ...positions };
+      for (const [key, pos] of this.gesture.preview) if (key.startsWith("p:")) positions[key.slice(2)] = pos;
+    }
+    this.pages.update(this.mode, this.currentPage, this.camera.zoom, this.viewport, this.camera, positions);
     if (this.sidecar.annotations.length > 80 && this.syncCards()) { this.measureCards(); this.updateSelectionPaint(); this.queueGeometry(); }
   }
   private activatePage(pageNumber: number) {
@@ -694,7 +755,7 @@ export class PdfAnnotatorView extends FileView {
 
   private pageAnnotations() { return (this.sidecar?.annotations ?? []).filter(annotation => annotation.page === this.currentPage); }
   private visibleAnnotations() { return (this.mode === "canvas" ? this.sidecar?.annotations ?? [] : this.pageAnnotations()).filter(annotation => this.mode === "reading" || !this.filter || annotation.category === this.filter); }
-  private position(annotation: Annotation): Point { return this.sidecar?.canvasLayout?.cards[annotation.id] ?? annotation.position ?? defaultPosition(this.pageAnnotations().indexOf(annotation), this.pageWidth); }
+  private position(annotation: Annotation): Point { return this.gesture?.preview?.get(cardKey(annotation.id)) ?? this.sidecar?.canvasLayout?.cards[annotation.id] ?? annotation.position ?? defaultPosition(this.pageAnnotations().indexOf(annotation), this.pageWidth); }
 
   private renderCategoryTools() {
     this.selectionBar.empty();
@@ -744,7 +805,6 @@ export class PdfAnnotatorView extends FileView {
       }
     }
     this.syncCards(); this.measureCards();
-    this.status.setText(`${this.file?.name ?? "PDF"}  /  Page ${this.currentPage}  ·  ${this.visibleAnnotations().length} of ${this.sidecar?.annotations.length ?? 0} annotations`);
     this.applyLayout(); this.updateSelectionPaint();
     if (this.sidebars.context?.owner === this || this.app.workspace.getActiveViewOfType(PdfAnnotatorView) === this) this.updateSidebar();
   }
@@ -814,8 +874,8 @@ export class PdfAnnotatorView extends FileView {
     const data = this.sidecar; if (!data) return;
     await this.pages.metadataReady; if (this.sidecar !== data) return;
     if (this.dimensionFrame) this.updateDimensions();
+    this.stopGesture(); const before = this.captureLayout();
     this.autoPages.clear(); this.autoCards.clear(); this.syncCards(true);
-    this.stopGesture(); const before = structuredClone(this.layout);
     arrangeLayout(this.layout, this.pages.sizes, this.sidecar.annotations, this.cardHeights());
     this.commitLayout(before); this.fit();
   }
@@ -975,15 +1035,15 @@ export class PdfAnnotatorView extends FileView {
     const gesture = this.gesture; if (!gesture || gesture.pointer !== event.pointerId) return;
     const dx = event.clientX - gesture.start.x, dy = event.clientY - gesture.start.y;
     if (gesture.nodes) {
-      if (!gesture.moved && Math.hypot(dx, dy) < 4) return;
-      gesture.moved = true;
+      if (!gesture.preview && Math.hypot(dx, dy) < 4) return;
+      gesture.preview ??= new Map();
       let delta = { x: dx / this.camera.zoom, y: dy / this.camera.zoom };
       if (this.layout.snap && !event.altKey) {
         const boxes = this.nodeBounds();
         const original = [...gesture.nodes].flatMap(([key, point]) => { const box = boxes.get(key); return box ? [{ ...box, x: point.x, y: point.y }] : []; });
         delta = snappedDelta(enclosingBounds(original), delta, [...boxes].filter(([key]) => !gesture.nodes!.has(key)).map(([, box]) => box), 8 / this.camera.zoom);
       }
-      for (const [key, origin] of gesture.nodes) this.setNodePosition(key, { x: origin.x + delta.x, y: origin.y + delta.y });
+      for (const [key, origin] of gesture.nodes) gesture.preview.set(key, { x: origin.x + delta.x, y: origin.y + delta.y });
       this.applyLayout(new Set(gesture.nodes.keys()));
     } else if (gesture.marquee) {
       const point = this.toWorld(event.clientX, event.clientY), origin = gesture.marquee;
@@ -1002,11 +1062,15 @@ export class PdfAnnotatorView extends FileView {
     const gesture = this.gesture; if (!gesture) return;
     this.gesture = null;
     if (gesture.element.hasPointerCapture(gesture.pointer)) gesture.element.releasePointerCapture(gesture.pointer);
-    if (gesture.before) {
-      if (cancel && this.sidecar) { this.sidecar.canvasLayout = gesture.before; this.applyLayout(); }
-      else this.commitLayout(gesture.before);
+    if (gesture.preview && this.sidecar) {
+      if (cancel) this.applyLayout();
+      else {
+        const before = this.captureLayout();
+        for (const [key, pos] of gesture.preview) this.setNodePosition(key, pos);
+        this.commitLayout(before);
+      }
     }
-    if (!cancel && gesture.nodeKey && !gesture.moved) this.selectNode(gesture.nodeKey);
+    if (!cancel && gesture.nodeKey && !gesture.preview) this.selectNode(gesture.nodeKey);
     this.marqueeEl.hidden = true; this.viewport.removeClass("is-panning");
   }
   private pinchTouches(event: TouchEvent) {
@@ -1129,7 +1193,7 @@ export class PdfAnnotatorView extends FileView {
     for (const annotation of this.visibleAnnotations()) {
       if (!this.cards.has(annotation.id)) continue;
       ids.add(annotation.id);
-      const color = this.categories.forAnnotation(annotation).hex, position = this.position(annotation), origin = this.layout.pages[annotation.page] ?? { x: 0, y: 0 };
+      const color = this.categories.forAnnotation(annotation).hex, position = this.position(annotation), origin = this.pagePosition(annotation.page) ?? { x: 0, y: 0 };
       const height = this.cardSizes.get(annotation.id) ?? estimatedHeight(annotation);
       const signature = JSON.stringify([position, origin, height, color, annotation.quads[0]]);
       let elements = this.connections.get(annotation.id);
@@ -1157,7 +1221,7 @@ export class PdfAnnotatorView extends FileView {
       }
       if (event.key === "Escape") { this.stopGesture(true); this.selectedNodes.clear(); this.multiSelect = false; this.updateSelectionPaint(); }
       if (event.key.startsWith("Arrow") && this.selectedNodes.size) {
-        event.preventDefault(); const before = structuredClone(this.layout), distance = event.shiftKey ? 50 : 10, boxes = this.nodeBounds();
+        event.preventDefault(); const before = this.captureLayout(), distance = event.shiftKey ? 50 : 10, boxes = this.nodeBounds();
         for (const member of this.expandedSelection()) { const box = boxes.get(member)!; this.setNodePosition(member, { x: box.x + (event.key === "ArrowLeft" ? -distance : event.key === "ArrowRight" ? distance : 0), y: box.y + (event.key === "ArrowUp" ? -distance : event.key === "ArrowDown" ? distance : 0) }); }
         this.commitLayout(before); return;
       }
@@ -1181,7 +1245,8 @@ export default class RemarkMyWordsPlugin extends Plugin {
     const stored: unknown = await this.loadData();
     this.categories = new CategoryStore(readCategorySettings(stored), (categories, theme) => this.saveData({ categories, theme }), readThemeColors(stored));
     this.sidebars = new Sidebars(this.app);
-    this.registerView(VIEW_TYPE, leaf => new PdfAnnotatorView(leaf, this.categories, this.sidebars));
+    const store = new AnnotationStore(this.app.vault);
+    this.registerView(VIEW_TYPE, leaf => new PdfAnnotatorView(leaf, this.categories, this.sidebars, store));
     for (const type of [COMMENTS_VIEW, PAGES_VIEW] as const) this.registerView(type, leaf => new PdfSidebar(leaf, type, this.categories, () => this.sidebars.context));
     this.registerEvent(this.app.workspace.on("active-leaf-change", leaf => {
       if (leaf?.view instanceof PdfAnnotatorView) { leaf.view.updateSidebar(); return; }

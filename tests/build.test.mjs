@@ -12,7 +12,7 @@ for (const [name, ending] of [['linux-like', '\n'], ['different checkout path', 
   await mkdir(path.join(dir, 'scripts'), {recursive: true});
   await mkdir(path.join(dir, 'node_modules/pdfjs-dist/build'), {recursive: true});
   await cp(path.join(root, 'src'), path.join(dir, 'src'), {recursive: true});
-  for (const file of ['esbuild.config.mjs', 'scripts/pdf-worker-plugin.mjs', 'LICENSE', 'node_modules/pdfjs-dist/LICENSE', 'node_modules/pdfjs-dist/package.json', 'node_modules/pdfjs-dist/build/pdf.mjs', 'node_modules/pdfjs-dist/build/pdf.worker.min.mjs']) {
+  for (const file of ['esbuild.config.mjs', 'tsconfig.json', 'scripts/pdf-worker-plugin.mjs', 'LICENSE', 'node_modules/pdfjs-dist/LICENSE', 'node_modules/pdfjs-dist/package.json', 'node_modules/pdfjs-dist/build/pdf.mjs', 'node_modules/pdfjs-dist/build/pdf.worker.min.mjs']) {
     let data = await readFile(path.join(root, file), 'utf8');
     if (file.endsWith('LICENSE')) data = data.replace(/\r?\n/g, ending);
     await writeFile(path.join(dir, file), data);

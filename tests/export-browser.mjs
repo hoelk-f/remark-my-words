@@ -37,6 +37,13 @@ export async function testExport({ evaluate, until, cdp }) {
     await submit(); await until(`!document.querySelector('.pdfaw-export-modal')`);
     assert.equal((await exported('Test Exports/Combined/')).length, 2, 'Repeated exports preserve the existing Markdown file');
     assert.equal((await exported('Test Exports/Combined/'))[0][1], combined[0][1]);
+    await evaluate(`view.selectedNodes=new Set(['g:export-group']);view.updateSelectionPaint();
+      view.pages.surfaces.get(1).body.dispatchEvent(new PointerEvent('pointerdown',{button:0,ctrlKey:true,cancelable:true,bubbles:true}))`);
+    assert.deepEqual(await evaluate('[...view.expandedSelection()]'), ['a:export-c'], 'Ctrl-click removes just one group member');
+    assert.deepEqual(await evaluate('view.layout.groups[0].members'), ['p:1','a:export-c'], 'Partial selection keeps membership');
+    await open();
+    assert.match(await evaluate(`document.querySelector('.pdfaw-export-summary').textContent`), /^1 comment from 1 page/);
+    await evaluate(`document.querySelector('.pdfaw-export-modal .pdfaw-modal-actions button').click()`);
     await evaluate(`view.selectedNodes=new Set(['g:export-group','a:export-a'])`); await open();
     assert.match(await evaluate(`document.querySelector('.pdfaw-export-summary').textContent`), /^3 comments from 2 pages/);
     await set('.pdfaw-export-format', 'individual'); await set('.pdfaw-export-folder', 'Test Exports/Retry');

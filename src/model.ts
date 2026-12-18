@@ -1,4 +1,4 @@
-import { readLayout } from "./board-model";
+import { readLayout, validId } from "./board-model";
 import type { BoardLayout } from "./board-model";
 /** PDF geometry stays at the original reader's scale; camera zoom never changes it. */
 export const PDF_SCALE = 1.35;
@@ -40,6 +40,7 @@ export type Sidecar = {
 };
 export type Bounds = { x: number; y: number; width: number; height: number };
 const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
+const timestamp = (n: unknown): n is number => finite(n) && Number.isFinite(new Date(n).getTime());
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const point = (value: unknown): value is Point => record(value) && finite(value.x) && finite(value.y);
 const quad = (value: unknown): value is Quad => record(value) && finite(value.x) && finite(value.y) && finite(value.w) && finite(value.h) && value.w > 0 && value.h > 0;
@@ -67,9 +68,9 @@ export function readSidecar(raw: string, pdfPath: string): Sidecar {
   const oldCategories: Record<string, Category> = { criticism: "limitation", question: "note", positive: "evidence", unclear: "note", literature: "evidence" };
   const ids = new Set<string>();
   const annotations = data.annotations.map((a): Annotation => {
-    if (!record(a) || typeof a.id !== "string" || ids.has(a.id) || !finite(a.page) || !Number.isInteger(a.page) || a.page < 1 ||
+    if (!record(a) || !validId(a.id) || ids.has(a.id) || !finite(a.page) || !Number.isInteger(a.page) || a.page < 1 ||
         !unknownArray(a.quads) || !a.quads.length || !a.quads.every(quad) ||
-        typeof a.text !== "string" || !finite(a.createdAt) || !finite(a.updatedAt) ||
+        typeof a.text !== "string" || !timestamp(a.createdAt) || !timestamp(a.updatedAt) ||
         (a.position !== undefined && !point(a.position)) ||
         (a.title !== undefined && typeof a.title !== "string") ||
         (a.comment !== undefined && typeof a.comment !== "string") ||

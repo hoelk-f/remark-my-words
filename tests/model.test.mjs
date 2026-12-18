@@ -16,6 +16,20 @@ assert.deepEqual(migrated.annotations[0].quads, annotation.quads);
 migrated.annotations[0].position = { x: -550, y: 1240 };
 migrated.annotations[0].tags = ['Methodik'];
 assert.deepEqual(readSidecar(JSON.stringify(migrated), 'renamed.pdf'), migrated);
+const grouped = structuredClone(migrated);
+grouped.annotations[0].id = 'legacy id / ä';
+grouped.canvasLayout = { version: 1, pages: {}, cards: {}, snap: false,
+  groups: [{ id: 'group', name: 'Group', members: ['p:2', 'a:legacy id / ä'] }] };
+assert.deepEqual(readSidecar(JSON.stringify(grouped), 'renamed.pdf'), grouped);
+for (const id of ['', '   ', 'first\nsecond']) {
+  assert.throws(() => readSidecar(JSON.stringify({ ...original, annotations: [{ ...annotation, id }] }), 'test.pdf'));
+  const broken = structuredClone(grouped);
+  broken.canvasLayout.groups[0].members[1] = 'a:' + id;
+  assert.throws(() => readSidecar(JSON.stringify(broken), 'test.pdf'));
+}
+for (const changes of [{ createdAt: -1e16 }, { updatedAt: 1e16 }]) {
+  assert.throws(() => readSidecar(JSON.stringify({ ...original, annotations: [{ ...annotation, ...changes }] }), 'test.pdf'));
+}
 for (const invalid of [null, { ...original, version: 99 }, { ...original, annotations: [annotation, annotation] }, { ...original, annotations: [{ ...annotation, quads: [] }] }, { ...original, annotations: [{ ...annotation, position: { x: null, y: 2 } }] }, { ...original, annotations: [{ ...annotation, category: 'constructor' }] }]) {
   assert.throws(() => readSidecar(JSON.stringify(invalid), 'test.pdf'));
 }

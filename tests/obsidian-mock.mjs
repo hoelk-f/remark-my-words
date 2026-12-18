@@ -44,7 +44,10 @@ export class Plugin {
 export class PluginSettingTab {
   constructor(app, plugin) { this.app = app; this.plugin = plugin; this.containerEl = document.createElement('div'); }
 }
-export class Notice { constructor(text) { (window.notices ??= []).push(text); } }
+export class Notice {
+  constructor(text) { (window.notices ??= []).push(text); }
+  hide() { this.hidden = true; }
+}
 export function setIcon(el, name) { el.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5" y="4" width="14" height="16" rx="3"/><path d="M9 9h6M9 13h6"/></svg>'; el.dataset.icon = name; }
 export class Menu {
   constructor() { this.items = []; }

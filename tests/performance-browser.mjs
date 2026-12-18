@@ -6,7 +6,13 @@ export async function testPerformance({evaluate,until}, baseline=false) {
     const loadMs=performance.now()-start;
     view.sidecar.annotations=Array.from({length:1200},(_,i)=>({id:'perf-'+i,page:1+Math.floor(i/10),text:'Benchmark passage',comment:'A longer benchmark comment. '.repeat(8),title:'Comment '+i,category:'note',color:'yellow',quads:[{x:50,y:100+(i%10)*30,w:90,h:20}],createdAt:1,updatedAt:1}));
     view.renderAnnotations();await view.showPage(1);
-    await new Promise(r=>setTimeout(r,400));
+    // Measure panning after background layout has settled. On slower hosts the
+    // page-size batches can still be changing positions well after 400 ms.
+    await view.pages.metadataReady;
+    for(let i=0;i<120;i++) {
+      await new Promise(r=>requestAnimationFrame(r));
+      if(!view.dimensionFrame && !view.rasterFrame && !view.geometryFrame) break;
+    }
     const originalRect=Element.prototype.getBoundingClientRect, originalLines=view.drawConnections;
     let pageMeasurements=0,lineRebuilds=0;
     Element.prototype.getBoundingClientRect=function(){if(this.classList.contains('pdfaw-page'))pageMeasurements++;return originalRect.call(this);};
@@ -27,7 +33,7 @@ export async function testPerformance({evaluate,until}, baseline=false) {
   if (!baseline) {
     // Deliberately stall page 2: the first page must still become usable, and
     // navigation to a distant page must bypass the metadata queue.
-    await evaluate(`(() => {
+    const stallMetadata = file => evaluate(`(() => {
       window.originalPrepare = view.pages.prepare;
       view.pages.prepare = async function(pdf) {
         const getPage = pdf.getPage.bind(pdf);
@@ -36,8 +42,9 @@ export async function testPerformance({evaluate,until}, baseline=false) {
         pdf.getPage = number => { if(number!==2)return getPage(number);window.metadataWaiting=true;return gate.then(()=>getPage(number)); };
         return originalPrepare.call(this,pdf);
       };
-      window.startupReady=false;window.startupLoad=view.onLoadFile(new TFile('Long.pdf')).then(()=>{window.startupReady=true;});
+      window.startupReady=false;window.startupLoad=view.onLoadFile(new TFile(${JSON.stringify(file)})).then(()=>{window.startupReady=true;});
     })()`);
+    await stallMetadata('Long.pdf');
     await until('startupReady && metadataWaiting');
     assert.equal(await evaluate('view.pageReady && view.currentPage===1'),true,'The first page is usable while later metadata is blocked');
     assert.equal(await evaluate('view.pages.surfaces.get(120).page'),null,'Startup does not wait for all page objects');
@@ -73,8 +80,27 @@ export async function testPerformance({evaluate,until}, baseline=false) {
     assert.equal(await evaluate('view.currentPage'),await evaluate('beforeFailedNavigation'),'A page-load failure leaves the current page usable');
     assert.equal(await evaluate('view.pageReady'),true);
     await evaluate('view.showPage(18)');assert.equal(await evaluate('view.currentPage'),18,'Navigation works again after a page-load failure');
+    await stallMetadata('Complex.pdf');
+    await until('startupReady && metadataWaiting');
+    await evaluate(`view.pages.prepare=originalPrepare;view.toggleSnap();view.selectNode('p:1');
+      view.root.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));view.saveQueue`);
+    const early = await evaluate(`JSON.parse(storage.get('Complex.pdf.obsidian-annot.json')).canvasLayout`);
+    assert.equal(early.snap,true);
+    assert.equal(early.pages[1].x,10,'Manual positions are saved while metadata is blocked');
+    assert.equal(early.pages[5],undefined,'Placeholder positions are never frozen on disk');
+    await evaluate('releaseMetadata();view.pages.metadataReady');
+    await until('view.dimensionFrame===0');
+    await evaluate('view.saveQueue');
+    const gap = 'view.layout.pages[5].y-view.layout.pages[4].y-view.pages.surfaces.get(4).height';
+    assert.ok(await evaluate(gap)>149,'Early edits do not make taller pages overlap');
+    await evaluate('view.restoreLayout(false);view.saveQueue');
+    assert.equal(await evaluate('view.layout.pages[1].x'),0);
+    assert.ok(await evaluate(gap)>149,'Undo computes automatic placement with the final page sizes');
+    await evaluate('view.restoreLayout(true);view.saveQueue');
     await evaluate('view.onLoadFile(new TFile("Complex.pdf"))');
     await evaluate('view.pages.metadataReady');await until('view.dimensionFrame===0');
+    assert.ok(await evaluate(gap)>149,'Mixed page sizes retain their spacing after reopening');
+    assert.equal(await evaluate('view.layout.pages[1].x'),10);
     assert.equal(await evaluate('view.pages.surfaces.size'),12);
     for(const number of [3,8,12,1]) {
       await evaluate('view.showPage('+number+')');

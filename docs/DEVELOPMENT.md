@@ -19,7 +19,8 @@ installable files into `dist/remark-my-words/`. No npm publication is needed.
 
 ## Architecture
 
-- `src/main.ts`: Obsidian file view, PDF rendering, canvas camera, interactions, and serialized saves.
+- `src/main.ts`: Obsidian file view, PDF rendering, canvas camera, interactions, and note autosave.
+- `src/annotation-store.ts`: per-PDF write queues, sidecar loading, and recovery of failed saves.
 - `src/model.ts`: categories, sidecar validation and migration, canvas geometry.
 - `src/selection.ts`: selection geometry from PDF text nodes.
 - `src/editor.ts`: comment form.
@@ -86,6 +87,9 @@ delta. Group frames follow their contents. Rearrange uses actual card heights an
 PDF page sizes, keeps group membership, and spaces the next page after the taller
 of the page and its two comment columns. Layout history snapshots only layout
 state, so it cannot roll back comment edits or resurrect deleted annotations.
+During a drag, temporary positions affect rendering only. Releasing the pointer
+commits the positions. Canceling leaves the saved layout and history untouched,
+even if document notes autosave during the drag.
 
 Use an isolated vault for host tests. Verify page dragging, thumbnail navigation
 after moving a page, selection/grouping, actual Obsidian context menus, group
@@ -128,6 +132,9 @@ direct navigation bypasses that queue. Only automatically placed, unmoved items
 are adjusted as sizes arrive, while the camera preserves the current page anchor.
 Saved positions remain unchanged. Rearrange waits for dimensions and measures
 comment heights before placing all pages and comments.
+While page sizes are pending, saves and history snapshots omit provisional
+positions. Reopening or undoing an early change fills in the missing positions
+using the available dimensions. A pending layout save finishes once sizes settle.
 
 Viewport updates run at most once per animation frame. Page visibility comes
 from saved coordinates and the camera, without measuring each page element.
@@ -180,6 +187,11 @@ green/purple to Evidence, and blue to Method. Data is migrated in memory and
 written on the next edit. Invalid sidecars are rejected without overwriting them.
 New sidecars are created only when the user changes something. Pending notes are
 flushed before switching documents or closing the view.
+The view disables note input and drains pending writes, including any final
+input event delivered during a write. Each plugin instance keeps the latest
+failed JSON snapshot per PDF in memory. Reopening the same PDF restores that
+draft after validating the existing sidecar. A successful save clears the draft
+and warning. Drafts do not survive a plugin or app restart.
 
 Concurrent changes from multiple views are not merged. Do not run both the old
 development plugin and Remark My Words against the same documents.
@@ -191,8 +203,9 @@ The plugin name is registered as a proper brand for sentence-case checks. The
 scoped npm override makes the linter use this project's pinned Obsidian types
 instead of its older exact peer version.
 
-`npm run test:build` builds in two independent temporary checkouts, including
-different license line endings, and compares output bytes. The embedded worker
+`npm run test:build` builds in two independent temporary checkouts with the
+project's `tsconfig.json` and different license line endings, then compares
+output bytes. The embedded worker
 uses a stable virtual module ID, so local filesystem paths do not enter the
 bundle. `npm run check:build` compares a fresh build with committed `main.js`;
 CI runs this on both Windows and Linux. Commit the rebuilt bundle with source
